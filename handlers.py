@@ -6,11 +6,21 @@ import json
 import logging
 import time
 import urllib.request
-from douyin import extract_douyin_url, format_video_info, parse_video
+from douyin import (DEFAULT_API_URL, compress_video_for_wechat, download_video,
+                    extract_douyin_url, format_video_caption, format_video_info, parse_video)
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote as _urlquote
 
 logger = logging.getLogger("WxPowerBot.handlers")
+
+
+def _video_send_ok(value) -> bool:
+    """判断 itchat.send_video 返回的 ReturnValue 是否成功。"""
+    if value is None or value is False:
+        return False
+    if isinstance(value, dict):
+        return (value.get("BaseResponse") or {}).get("Ret", 0) == 0
+    return True
 
 
 class CommandHandlers:
@@ -164,6 +174,8 @@ class CommandHandlers:
     PANSOU_SOURCE_LABELS = {
         "quark": "夸克网盘", "115": "115网盘", "baidu": "百度网盘",
         "uc": "UC网盘", "magnet": "磁力链接",
+        "aliyun": "阿里云盘", "tianyi": "天翼云盘", "xunlei": "迅雷云盘",
+        "guangya": "光亚网盘", "mobile": "移动云盘", "unknown": "其他",
     }
 
     def _is_pansou_command(self, text: str) -> Optional[str]:
@@ -195,7 +207,7 @@ class CommandHandlers:
         with self._acl_lock:
             group = self._group_acl(group_id, group_name)
             if not group.get("authorized"):
-                self._send_text(group_id, "本群尚未开启 Hermes，请先发送：开启授权")
+                self._send_text(group_id, "本群尚未开启授权，请先发送：开启授权")
                 return True
             if not sender_id and not sender:
                 self._send_text(group_id, "无法识别发送者身份。")
@@ -216,9 +228,16 @@ class CommandHandlers:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 raw = json.loads(resp.read().decode("utf-8"), strict=False)
             merged = raw.get("data", {}).get("merged_by_type", {})
+            # 允许通过 config.json 的 pansou_types 覆盖白名单（逗号分隔），默认保持原 5 类
+            allowed = self.PANSOU_ALLOWED_TYPES
+            custom_types = self.get("pansou_types", "")
+            if isinstance(custom_types, str) and custom_types.strip():
+                allowed = {t.strip().lower() for t in custom_types.replace("，", ",").split(",") if t.strip()}
+            elif isinstance(custom_types, (list, tuple, set)) and custom_types:
+                allowed = {str(t).strip().lower() for t in custom_types if str(t).strip()}
             results = []
             for src_type, items in merged.items():
-                if str(src_type).lower() not in self.PANSOU_ALLOWED_TYPES:
+                if str(src_type).lower() not in allowed:
                     continue
                 for item in items[:5]:
                     url_str = item.get("url", "")
@@ -372,9 +391,34 @@ class CommandHandlers:
         fp = media["path"]
         if not fp.exists():
             self._send_text(group_id, "媒体文件已过期，请重新发送。"); return True
-        self._send_text(group_id, f"⏫ 正在上传 {media['name']} 到 CFTC...")
+        self._send_text(group_id, f"⏫ 正在上传 {media['name']} 到图床...")
         url = self._cftc_upload_file(fp, media["name"], storage_type)
-        self._send_text(group_id, f"✅ 上传成功：{url}" if url else "上传失败，请重试。")
+        if not url:
+            self._send_text(group_id, "上传失败，请重试。")
+            return True
+
+        # 生成短链（K-Vault: /file/xxx → /s/xxx）与二维码
+        short_url = self._cftc_short_url(url)
+        qr_path = self._make_qrcode(short_url or url)
+        # 先发二维码图片，再发格式化文字
+        if qr_path:
+            try:
+                self._send_image(group_id, qr_path)
+            except Exception:
+                logger.exception("cftc send qrcode failed")
+            finally:
+                import os
+                try:
+                    os.remove(qr_path)
+                except Exception:
+                    pass
+        shown = short_url or url
+        self._send_text(
+            group_id,
+            "✅ 文件上传成功\n\n"
+            "📝 图床直链：\n" + shown + "\n\n"
+            "🔍 扫描上方二维码快速访问",
+        )
         return True
 
     # ── LSPosed 模块更新 ─────────────────────────────────────────────
@@ -525,7 +569,7 @@ class CommandHandlers:
                     gs[new_gid] = gs.pop(old_gid)
                     gs_file.write_text(json.dumps(gs, ensure_ascii=False, indent=2))
 
-            lsposed_cfg = self.lsposed_dir / "config.json"
+            lsposed_cfg = self.data_dir / "lsposed" / "config.json"
             if lsposed_cfg.exists():
                 lcfg = json.loads(lsposed_cfg.read_text())
                 tg = lcfg.get("target_groups", [])
@@ -574,11 +618,56 @@ class CommandHandlers:
                 return True
             if not group.get("douyin_enabled", True):
                 return True
-        self._send_text(group_id, "⏳ 正在解析抖音视频...")
-        data = parse_video(url)
-        result = format_video_info(data)
-        if result:
-            self._send_text(group_id, result)
-        else:
-            self._send_text(group_id, "❌ 抖音视频解析失败")
+        self._send_text(group_id, "⏳ 正在解析下载抖音视频...")
+        data = parse_video(
+            url,
+            self.get("douyin_api", "") or DEFAULT_API_URL,
+            self.get("douyin_cookie", "") or "",
+            api_key=self.get("douyin_api_key", "") or "",
+        )
+        if not data or data.get("_error"):
+            self._send_text(group_id, format_video_info(data) or "❌ 抖音视频解析失败")
+            return True
+
+        ctype = data.get("type") or "video"
+        # 图文/实况无法作为视频消息发送，回退文字信息
+        if ctype in ("image", "live"):
+            self._send_text(group_id, format_video_info(data) or "❌ 抖音内容解析失败")
+            return True
+
+        path, err = download_video(data)
+        if not path:
+            self._send_text(group_id, f"❌ 视频下载失败：{err}")
+            return True
+
+        # 大视频压缩到微信网页版可上传的体积，保证能发原生视频
+        path, cerr = compress_video_for_wechat(path)
+        if cerr:
+            self._send_text(group_id, f"❌ {cerr}，改为发送文字信息\n" + (format_video_info(data) or ""))
+            return True
+
+        # 先发配文（标题/作者/时长/音乐，不带链接），视频放最后发
+        caption = format_video_caption(data)
+        if caption:
+            self._send_text(group_id, caption)
+
+        # 发送微信原生视频消息（Type=43，客户端可直接播放）——放在最后
+        try:
+            ret = self._itchat.send_video(path, toUserName=group_id)
+            ok = _video_send_ok(ret)
+            if ok:
+                logger.info("SEND VIDEO -> %s", group_id[:16])
+            else:
+                logger.warning("send_video failed: %s", ret)
+                # 配文已发出，失败时只补链接作为兜底，不重复标题等信息
+                self._send_text(group_id, "❌ 视频发送失败，链接：\n" + (data.get("play_url") or format_video_info(data) or ""))
+        except Exception:
+            logger.exception("send_video exception")
+            self._send_text(group_id, "❌ 视频发送异常，链接：\n" + (data.get("play_url") or format_video_info(data) or ""))
+        finally:
+            import os
+            try:
+                os.remove(path)
+            except Exception:
+                pass
         return True

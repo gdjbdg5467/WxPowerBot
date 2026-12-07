@@ -12,6 +12,17 @@ from urllib.parse import urlencode as _urlencode
 logger = logging.getLogger("WxPowerBot.tg_fwd")
 
 MAX_MESSAGE_LENGTH = 3500
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp")
+VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm")
+
+
+def _ok(value) -> bool:
+    """itchat 的 send_* 返回 ReturnValue(dict)，必须看 BaseResponse.Ret。"""
+    if value is None or value is False:
+        return False
+    if isinstance(value, dict):
+        return (value.get("BaseResponse") or {}).get("Ret", 0) == 0
+    return True
 
 
 class TGForwarder:
@@ -22,6 +33,7 @@ class TGForwarder:
         self.tg_fwd_cache = self.tg_fwd_dir / "media_cache"
         self.tg_fwd_dir.mkdir(parents=True, exist_ok=True)
         self.tg_fwd_cache.mkdir(parents=True, exist_ok=True)
+        self._acl_getter = None
 
     def _api_call(self, token: str, method: str, params: dict = None, timeout: int = 30) -> dict:
         qs = _urlencode(params) if params else ""
@@ -72,7 +84,7 @@ class TGForwarder:
         out = prefix
         if text:
             out = f"{prefix}\n{text}" if prefix else text
-        for ent in msg.get("entities", []):
+        for ent in (msg.get("caption_entities") or msg.get("entities") or []):
             if ent.get("type") == "text_link" and ent.get("url"):
                 out += f"\n🔗 {ent['url']}"
         return out[:MAX_MESSAGE_LENGTH].strip() if len(out) > MAX_MESSAGE_LENGTH else out.strip()
@@ -97,7 +109,7 @@ class TGForwarder:
         if not tg_path:
             return None
         fname = self._orig_filename(msg, msg_id, ext)
-        local_path = self.tg_fwd_cache / fname
+        local_path = self.tg_fwd_cache / f"{msg_id}_{fname}"
         if local_path.exists():
             return local_path
         dl_url = f"https://api.telegram.org/file/bot{token}/{tg_path}"
@@ -131,8 +143,34 @@ class TGForwarder:
     def _is_enabled(self, group_id: str) -> bool:
         return self._load_gstate().get(group_id, {}).get("enabled", True)
 
-    def start_poll(self, itchat_instance) -> None:
+    def _acl_groups(self) -> dict:
+        try:
+            groups = self._acl_getter() if self._acl_getter else {}
+            return groups if isinstance(groups, dict) else {}
+        except Exception:
+            return {}
+
+    def _target_groups(self, rule_groups: list) -> list:
+        """优先用 ACL 里「已授权且开启 TG 转发」的群（后台开关即时生效），
+        没有 ACL 时回落到配置文件里的群列表。"""
+        acl = self._acl_groups()
+        if acl:
+            dynamic = [gid for gid, g in acl.items()
+                       if isinstance(g, dict) and g.get("authorized") and g.get("tg_fwd_enabled")]
+            if dynamic:
+                return dynamic
+        return list(rule_groups or [])
+
+    def _should_send(self, group_id: str) -> bool:
+        acl = self._acl_groups()
+        g = acl.get(group_id)
+        if isinstance(g, dict):
+            return bool(g.get("authorized")) and bool(g.get("tg_fwd_enabled"))
+        return self._is_enabled(group_id)
+
+    def start_poll(self, itchat_instance, acl_getter=None) -> None:
         """启动 TG 轮询线程。"""
+        self._acl_getter = acl_getter
         threading.Thread(
             target=self._poll_loop,
             args=(itchat_instance,),
@@ -160,8 +198,10 @@ class TGForwarder:
 
                 for rule in rules:
                     tg_channel = rule.get("tg_channel", "")
-                    wechat_groups = rule.get("wechat_groups", [])
-                    if not tg_channel or not wechat_groups:
+                    if not tg_channel:
+                        continue
+                    wechat_groups = self._target_groups(rule.get("wechat_groups", []))
+                    if not wechat_groups:
                         continue
                     state = self._load_state(tg_channel)
                     last_update_id = state.get("last_update_id")
@@ -188,23 +228,33 @@ class TGForwarder:
                         has_media = any(k in msg for k in ("photo", "video", "document", "audio", "animation", "voice"))
                         media_path = self._download_media(token, msg, msg_id) if has_media else None
                         for wx_group in wechat_groups:
-                            if not self._is_enabled(wx_group):
+                            if not self._should_send(wx_group):
                                 continue
                             if itchat is None:
                                 continue
+                            sent_ok = False
                             if formatted:
-                                try: itchat.send(formatted, toUserName=wx_group)
+                                try:
+                                    itchat.send(formatted, toUserName=wx_group)
+                                    sent_ok = True
                                 except Exception as e: logger.error("send to %s failed: %s", wx_group[:16], e)
                             if media_path:
                                 try:
                                     ext = media_path.suffix.lower()
-                                    if ext in (".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp"):
+                                    if ext in IMAGE_EXTS:
                                         ok = itchat.send_image(str(media_path), toUserName=wx_group)
-                                        if ok is False or ok is None:
-                                            ok = itchat.send_file(str(media_path), toUserName=wx_group)
+                                        if not _ok(ok):
+                                            itchat.send_file(str(media_path), toUserName=wx_group)
+                                    elif ext in VIDEO_EXTS and hasattr(itchat, "send_video"):
+                                        ok = itchat.send_video(str(media_path), toUserName=wx_group)
+                                        if not _ok(ok):
+                                            itchat.send_file(str(media_path), toUserName=wx_group)
                                     else:
-                                        ok = itchat.send_file(str(media_path), toUserName=wx_group)
+                                        itchat.send_file(str(media_path), toUserName=wx_group)
+                                    sent_ok = True
                                 except Exception as e: logger.error("media send failed: %s", e)
+                            if sent_ok:
+                                logger.info("TG 转发成功 msg_id=%s -> %s", msg_id, wx_group[:16])
                         if media_path and media_path.exists():
                             try: media_path.unlink()
                             except Exception: pass

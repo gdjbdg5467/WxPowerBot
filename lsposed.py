@@ -4,6 +4,7 @@ WxPowerBot — LSPosed 模块更新追踪
 import json
 import logging
 import os
+import re
 import ssl
 import threading
 import time
@@ -64,6 +65,7 @@ class LSPosedTracker:
     def _poll_loop(self, bot, acl_getter) -> None:
         logger.info("LSPosed: poll loop started")
         first_run = True
+        cfg = self.load_config()
         while True:
             try:
                 cfg = self.load_config()
@@ -72,75 +74,133 @@ class LSPosedTracker:
                 first_run = False
             except Exception:
                 logger.exception("LSPosed poll error")
-            for _ in range(cfg.get("interval_seconds", 1800) // 5):
+            # cfg 可能因 load_config 异常而未定义，这里兜底
+            interval = int((cfg or {}).get("interval_seconds", 1800) or 1800)
+            for _ in range(max(1, interval // 5)):
                 time.sleep(5)
+
+    @staticmethod
+    def _normalize_repos(raw) -> list:
+        """custom_repos 兼容两种写法：字符串（owner/repo 或完整 URL）与字典。"""
+        out = []
+        for item in raw or []:
+            if isinstance(item, dict):
+                owner = str(item.get("owner", "")).strip()
+                repo = str(item.get("repo", "")).strip()
+                if owner and repo:
+                    out.append({"owner": owner, "repo": repo,
+                                "name": item.get("name") or f"{owner}/{repo}"})
+                continue
+            s = str(item).strip()
+            if not s:
+                continue
+            m = re.search(r"github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)", s)
+            if m:
+                owner, repo = m.group(1), m.group(2)
+            elif "/" in s:
+                owner, _, repo = s.partition("/")
+                owner, repo = owner.strip(), repo.strip()
+            else:
+                continue
+            repo = repo[:-4] if repo.endswith(".git") else repo
+            if owner and repo:
+                out.append({"owner": owner, "repo": repo, "name": f"{owner}/{repo}"})
+        return out
 
     def _run_once(self, cfg: dict, bot, acl_getter, first_run: bool) -> int:
         state = self.load_state()
-        updates = []
+        module_updates = []
+        custom_updates = []
         max_up = cfg.get("max_updates_per_tick", 10)
+        token = cfg.get("github_token", "")
 
         # 模块市场
         modules = self._fetch_modules(cfg)
         if modules:
             for mod in modules:
-                if len(updates) >= max_up: break
+                if len(module_updates) >= max_up:
+                    break
                 mname = mod.get("name", "") or mod.get("moduleName", "")
-                if not mname: continue
-                ver = mod.get("version", "") or mod.get("versionName", "") or "0"
+                if not mname:
+                    continue
+                lr = mod.get("latestRelease") or {}
+                ver = (mod.get("version") or mod.get("versionName")
+                       or (lr.get("tagName") if isinstance(lr, dict) else "")
+                       or (lr.get("name") if isinstance(lr, dict) else "") or "")
+                if not ver:
+                    continue
                 old_ver = state.get("modules", {}).get(mname, "")
-                if ver and ver != old_ver:
-                    updates.append({"type": "module", "name": mname, "version": ver, "old_version": old_ver, "mod": mod})
-            state.setdefault("modules", {}).update({u["name"]: u["version"] for u in updates})
+                if ver != old_ver:
+                    module_updates.append({"type": "module", "name": mname, "version": ver,
+                                           "old_version": old_ver, "mod": mod})
 
         # 自定义仓库 (GitHub Releases)
-        for repo in cfg.get("custom_repos", []):
-            if len(updates) >= max_up: break
-            owner, repo_name, label = repo.get("owner", ""), repo.get("repo", ""), repo.get("name", f"{repo.get('owner','?')}/{repo.get('repo','?')}")
-            if not owner or not repo_name: continue
+        for repo in self._normalize_repos(cfg.get("custom_repos", [])):
+            if len(module_updates) + len(custom_updates) >= max_up:
+                break
+            owner, repo_name = repo["owner"], repo["repo"]
+            label = repo.get("name") or f"{owner}/{repo_name}"
             try:
+                headers = {"User-Agent": cfg.get("user_agent", "WxPowerBot/1.0"),
+                           "Accept": "application/json"}
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
                 req = urllib.request.Request(
                     f"https://api.github.com/repos/{owner}/{repo_name}/releases/latest",
-                    headers={"User-Agent": cfg.get("user_agent"), "Accept": "application/json"},
+                    headers=headers,
                 )
                 with urllib.request.urlopen(req, timeout=15) as resp:
                     release = json.loads(resp.read())
                 tag = release.get("tag_name", "")
-                old_tag = state.get("custom_repos", {}).get(f"{owner}/{repo_name}", "")
+                repo_key = f"{owner}/{repo_name}"
+                old_tag = state.get("custom_repos", {}).get(repo_key, "")
                 if tag and tag != old_tag:
                     asset = (release.get("assets") or [{}])[0]
-                    updates.append({
+                    custom_updates.append({
                         "type": "custom", "name": label, "version": tag, "old_version": old_tag,
-                        "url": asset.get("browser_download_url", ""),
+                        "repo_key": repo_key,
+                        "url": asset.get("browser_download_url", "") or release.get("html_url", ""),
                         "body": (release.get("body") or "")[:500],
                     })
-                state.setdefault("custom_repos", {})[f"{owner}/{repo_name}"] = tag
             except Exception:
                 logger.debug("GitHub fetch failed for %s/%s", owner, repo_name)
 
+        # 分别记录基线，避免自定义仓库污染 modules 状态
+        if module_updates:
+            state.setdefault("modules", {}).update({u["name"]: u["version"] for u in module_updates})
+        if custom_updates:
+            state.setdefault("custom_repos", {}).update({u["repo_key"]: u["version"] for u in custom_updates})
         self.save_state(state)
+
         if first_run:
-            logger.info("LSPosed: baseline %d modules, %d custom repos", len(state.get("modules", {})), len(state.get("custom_repos", {})))
+            logger.info("LSPosed: baseline %d modules, %d custom repos",
+                        len(state.get("modules", {})), len(state.get("custom_repos", {})))
             return 0
+        updates = module_updates + custom_updates
         if not updates:
             return 0
 
-        # 推送更新
-        groups = cfg.get("target_groups", [])
-        acl_groups = acl_getter()
+        # 推送更新：优先用配置里的 target_groups，否则回落到「已授权且开启模块推送」的群
+        groups = list(cfg.get("target_groups", []) or [])
+        acl_groups = acl_getter() if acl_getter else {}
+        if not groups and isinstance(acl_groups, dict):
+            groups = [gid for gid, g in acl_groups.items()
+                      if isinstance(g, dict) and g.get("authorized") and g.get("lsposed_enabled")]
         for up in updates[:max_up]:
             msg = self._format_update(up)
             sent = False
             for gid in groups:
-                if bot is None: break
-                gi = acl_groups.get(gid, {})
-                if not gi.get("authorized") or not gi.get("lsposed_enabled"):
+                if bot is None:
+                    break
+                gi = acl_groups.get(gid, {}) if isinstance(acl_groups, dict) else {}
+                if gi and (not gi.get("authorized") or not gi.get("lsposed_enabled")):
                     continue
                 try:
                     bot.send(msg, toUserName=gid)
                     time.sleep(0.5)
                     sent = True
-                except Exception: pass
+                except Exception:
+                    logger.warning("LSPosed: send to %s failed", str(gid)[:16])
             if sent:
                 logger.info("LSPosed pushed: %s -> %s", up["name"], up["version"])
         return len(updates)
@@ -156,6 +216,16 @@ class LSPosedTracker:
                     return modules
             except Exception as e:
                 logger.debug("GitHub API failed: %s", e)
+        # 官方模块市场 JSON（原来从未被请求）
+        url = cfg.get("modules_url")
+        if url:
+            try:
+                modules = self._fetch_modules_url(url, cfg)
+                if modules:
+                    self.modules_cache.write_text(json.dumps(modules, ensure_ascii=False))
+                    return modules
+            except Exception as e:
+                logger.debug("modules_url fetch failed: %s", e)
         # Fallback: local cache
         try:
             if self.modules_cache.exists():
@@ -163,6 +233,20 @@ class LSPosedTracker:
                 if isinstance(data, list): return data
                 if isinstance(data, dict): return data.get("modules", data.get("data", []))
         except Exception: pass
+        return []
+
+    def _fetch_modules_url(self, url: str, cfg: dict) -> list:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": cfg.get("user_agent", "WxPowerBot/1.0")},
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for key in ("modules", "data", "list"):
+                if isinstance(data.get(key), list):
+                    return data[key]
         return []
 
     def _fetch_via_github(self, org: str, token: str, cfg: dict) -> list:

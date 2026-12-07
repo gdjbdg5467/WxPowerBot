@@ -82,10 +82,11 @@ class WeRSSPoller:
 
     def _api_login(self) -> Optional[str]:
         """登录 WeRSS 获取 token。"""
-        url = f"{self._base_url}/auth/login"
+        url = f"{self._base_url.rstrip('/')}/auth/login"
         data = _urlencode({
             "username": self._username,
             "password": self._password,
+            "grant_type": "password",
         }).encode()
         try:
             req = urllib.request.Request(
@@ -93,22 +94,34 @@ class WeRSSPoller:
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
-                body = json.loads(resp.read().decode())
-            return body.get("data", {}).get("access_token")
-        except Exception:
-            logger.warning("WeRSS: login failed (server unreachable or config missing)")
+                body = json.loads(resp.read().decode("utf-8", "replace"))
+            if not isinstance(body, dict):
+                return None
+            payload = body.get("data") if isinstance(body.get("data"), dict) else body
+            token = payload.get("access_token") or payload.get("token")
+            return token or None
+        except Exception as e:
+            logger.warning("WeRSS: login failed (%s)", str(e)[:100])
             return None
 
     def _api_articles(self, token: str) -> List[Dict[str, Any]]:
-        """获取最新文章列表。"""
-        url = f"{self._base_url}/articles?page=1&page_size=10"
+        """获取最新文章列表（兼容 data.list / data.items / data 直接是列表）。"""
+        url = f"{self._base_url.rstrip('/')}/articles?page=1&page_size=10"
         try:
             req = urllib.request.Request(
                 url, headers={"Authorization": f"Bearer {token}"},
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
-                body = json.loads(resp.read().decode())
-            return body.get("data", {}).get("list", [])
+                body = json.loads(resp.read().decode("utf-8", "replace"))
+            data = body.get("data") if isinstance(body, dict) else body
+            if isinstance(data, dict):
+                for key in ("list", "items", "articles"):
+                    if isinstance(data.get(key), list):
+                        return data[key]
+                return []
+            if isinstance(data, list):
+                return data
+            return []
         except Exception:
             logger.warning("WeRSS: fetch articles failed (will retry in %ds)", WERSS_POLL_INTERVAL)
             return []
@@ -132,14 +145,24 @@ class WeRSSPoller:
     # ── 推送 ─────────────────────────────────────────────────────────
 
     def _enabled_groups(self) -> List[str]:
-        """返回已授权且开启推文的群 ID 列表。"""
+        """返回已授权且开启推文的群 ID 列表。
+
+        acl_getter 可能返回完整 ACL（{"groups": {...}}）或直接是 groups 字典，两种都兼容。
+        """
         if not self._acl_getter:
             return []
-        acl = self._acl_getter()
-        groups = acl.get("groups", {})
+        try:
+            acl = self._acl_getter() or {}
+        except Exception:
+            return []
+        if not isinstance(acl, dict):
+            return []
+        groups = acl.get("groups", acl)
+        if not isinstance(groups, dict):
+            return []
         return [
             gid for gid, g in groups.items()
-            if g.get("authorized") and g.get("werss_enabled", True)
+            if isinstance(g, dict) and g.get("authorized") and g.get("werss_enabled", True)
         ]
 
     def _push_article(self, article: Dict[str, Any]) -> None:
@@ -161,9 +184,9 @@ class WeRSSPoller:
             try:
                 self._itchat.send(msg, toUserName=gid)
                 time.sleep(0.3)
+                logger.info("WeRSS: pushed '%s' to %s", title[:30], gid[:16])
             except Exception:
                 logger.exception("WeRSS: push to %s failed", gid[:16])
-            logger.info("WeRSS: pushed '%s' to %s", title[:30], gid[:16])
 
     def _push_articles_batch(self, articles: List[Dict[str, Any]]) -> None:
         """将同一公众号的多篇文章合并为一条消息推送。"""
@@ -190,6 +213,7 @@ class WeRSSPoller:
             try:
                 self._itchat.send(msg, toUserName=gid)
                 time.sleep(0.3)
+                logger.info("WeRSS: batch pushed (%d 篇) to %s", len(articles), gid[:16])
             except Exception:
                 logger.exception("WeRSS: batch push to %s failed", gid[:16])
 
@@ -198,16 +222,16 @@ class WeRSSPoller:
     def _poll_loop(self) -> None:
         logger.info("WeRSS: poll loop started")
         self.werss_dir.mkdir(parents=True, exist_ok=True)
-        seen_ids: set = set()
         state = self._load_state()
-        seen_ids = set(state.get("seen_ids", []))
+        seen_list: List[Any] = list(state.get("seen_ids", []))
+        seen_ids: set = set(seen_list)
 
         while not self._stop.is_set():
             try:
                 self._load_config()  # 热重载配置
                 token = self._api_login()
                 if not token:
-                    time.sleep(60)
+                    self._stop.wait(60)
                     continue
 
                 articles = self._api_articles(token)
@@ -221,35 +245,41 @@ class WeRSSPoller:
                     self._stop.wait(WERSS_POLL_INTERVAL)
                     continue
 
-                fresh_ids = set()
+                def _mark(aid):
+                    if aid is None:
+                        return
+                    if aid not in seen_ids:
+                        seen_ids.add(aid)
+                        seen_list.append(aid)
+
                 # 集客之家文章批量推送（合并3条）
                 jk_articles = [a for a in new_articles if a.get("mp_name", "") == "集客之家"]
                 other_articles = [a for a in new_articles if a.get("mp_name", "") != "集客之家"]
 
                 for a in other_articles:
-                    fresh_ids.add(a.get("id", ""))
+                    _mark(a.get("id"))
                     try:
                         self._push_article(a)
                     except Exception:
                         logger.exception("WeRSS: push single failed")
 
                 if jk_articles:
-                    jk_articles.sort(key=lambda a: a.get("publish_time", 0) or a.get("id", ""), reverse=True)
+                    jk_articles.sort(key=lambda a: a.get("publish_time", 0) or 0, reverse=True)
                     batch = jk_articles[:3]
                     for a in batch:
-                        fresh_ids.add(a.get("id", ""))
+                        _mark(a.get("id"))
                     try:
                         self._push_articles_batch(batch)
                     except Exception:
                         logger.exception("WeRSS: push batch failed")
 
-                seen_ids |= fresh_ids
-                # 只保存最近 200 条 ID
-                if len(seen_ids) > 200:
-                    seen_ids = set(sorted(seen_ids, reverse=True)[:200])
+                # 只保留最近 200 条 ID（按首次出现顺序，避免混合类型排序报错）
+                if len(seen_list) > 300:
+                    seen_list = seen_list[-200:]
+                    seen_ids = set(seen_list)
 
                 self._save_state({
-                    "seen_ids": sorted(seen_ids),
+                    "seen_ids": seen_list,
                     "updated_at": int(time.time()),
                 })
 

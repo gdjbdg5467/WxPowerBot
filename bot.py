@@ -29,6 +29,10 @@ logging.basicConfig(
 logger = logging.getLogger("WxPowerBot")
 
 
+class _QRRefreshRequested(Exception):
+    """后台请求刷新二维码时，从 itchat 的登录轮询回调里抛出，用于打断当前登录流程。"""
+
+
 def _truthy(value: Any, default: bool = False) -> bool:
     if value is None: return default
     if isinstance(value, bool): return value
@@ -95,6 +99,11 @@ class WxPowerBot:
         self._login_ts = 0
         self._chat_names: Dict[str, str] = {}
         self._startup_ts = time.time()
+        # 二维码状态（供管理后台展示 / 刷新）
+        self._qr_status = "waiting"
+        self._qr_uuid = ""
+        self._qr_generated_at = 0.0
+        self._qr_refresh_requested = False
 
         # ACL
         self._acl_lock = threading.RLock()
@@ -115,6 +124,8 @@ class WxPowerBot:
         self.PANSOU_SOURCE_LABELS = {
             "quark": "夸克网盘", "115": "115网盘", "baidu": "百度网盘",
             "uc": "UC网盘", "magnet": "磁力链接",
+            "aliyun": "阿里云盘", "tianyi": "天翼云盘", "xunlei": "迅雷云盘",
+            "guangya": "光亚网盘", "mobile": "移动云盘", "unknown": "其他",
         }
 
     # ── 配置 ──────────────────────────────────────────────────────────
@@ -179,16 +190,15 @@ class WxPowerBot:
             restored = self._find_restorable_group_acl(group_id, group_name)
             if isinstance(restored, dict):
                 old_id = next((eid for eid, ex in groups.items() if ex is restored), "")
-                g = {
+                # 完整继承旧条目（含各功能开关、自定义指令、管理员/授权用户），
+                # 否则重新登录后 GID 变化会把这些配置重置成默认值
+                g = dict(restored)
+                g.update({
                     "name": group_name or restored.get("name") or group_id,
-                    "authorized": bool(restored.get("authorized")),
-                    "owner_uid": restored.get("owner_uid", ""),
-                    "initial_admin_uid": restored.get("initial_admin_uid", ""),
-                    "admins": list(restored.get("admins", [])),
-                    "allowed_users": list(restored.get("allowed_users", [])),
-                    "members_cache": {}, "created_at": restored.get("created_at", now),
-                    "updated_at": now, "restored_from_group_id": old_id,
-                }
+                    "members_cache": {},
+                    "updated_at": now,
+                    "restored_from_group_id": old_id,
+                })
                 groups[group_id] = g
                 # 删除旧 ID 条目，避免同群名重复
                 if old_id and old_id != group_id:
@@ -318,7 +328,9 @@ class WxPowerBot:
 
     def _send_text(self, chat_id: str, text: str) -> None:
         if self._itchat is None: return
-        try: self._itchat.send(str(text), toUserName=chat_id)
+        try:
+            self._itchat.send(str(text), toUserName=chat_id)
+            logger.info("SEND -> %s: %s", chat_id[:16], str(text).replace("\n", " ")[:80])
         except Exception: logger.exception("send to %s failed", chat_id[:16])
 
     # ── 命令处理 ──────────────────────────────────────────────────────
@@ -395,6 +407,24 @@ class WxPowerBot:
         logger.info("QR: uuid=%s status=%s", uuid, status)
         if data: self.qr_png.write_bytes(data)
         if uuid: self.qr_url_txt.write_text(f"https://login.weixin.qq.com/l/{str(uuid).strip()}\n")
+        # 记录状态供后台展示
+        self._qr_status = {
+            "0": "waiting", "408": "waiting", "201": "scanned",
+            "200": "confirmed", "400": "expired",
+        }.get(str(status), str(status))
+        self._qr_uuid = str(uuid or "")
+        self._qr_generated_at = time.time()
+
+        # 后台点了「刷新二维码」：抛出异常打断 itchat 的登录循环，由 _run_itchat 重新发起
+        if self._qr_refresh_requested:
+            self._qr_refresh_requested = False
+            logger.info("收到刷新二维码请求，重新获取二维码")
+            raise _QRRefreshRequested()
+
+        # itchat 1.5.x 的登录轮询循环里没有 sleep（Dockerfile 的慢速轮询补丁未命中），
+        # 扫码后高频请求会被微信侧判死（返回 400），这里把轮询压到 ~1.5s
+        if str(status) != "0":
+            time.sleep(1.5)
 
     def _login_callback(self) -> None:
         self._login_ts = time.time()
@@ -435,6 +465,18 @@ class WxPowerBot:
                 if not name: continue
                 best_id = name_best.get(name, ("", 0))[0]
                 if gid != best_id:
+                    # 先把旧条目里有、而保留条目缺失/为假的配置迁过去，避免去重时丢开关
+                    keep = groups.get(best_id)
+                    if isinstance(keep, dict):
+                        for k, v in g.items():
+                            if k in ("name", "members_cache", "created_at", "updated_at", "restored_from_group_id"):
+                                continue
+                            if k not in keep:
+                                keep[k] = v
+                            elif isinstance(v, bool) and v and not keep.get(k):
+                                keep[k] = True
+                            elif isinstance(v, (list, dict)) and v and not keep.get(k):
+                                keep[k] = v
                     to_delete.append(gid)
                     logger.info("清理重复群: name=%s old_id=%s (保留 %s)",
                                 name, gid[:16], best_id[:16])
@@ -448,8 +490,12 @@ class WxPowerBot:
 
     def _run_itchat(self) -> None:
         try:
-            import itchat
+            import itchat as _itchat_mod
             from itchat.content import TEXT
+            # itchat-uos 1.5.x 是实例式 API（模块只有 load_sync_itchat），
+            # 1.4.x 仍是模块级包装函数 —— 两种形态都兼容
+            _factory = getattr(_itchat_mod, "load_sync_itchat", None)
+            itchat = _factory() if callable(_factory) else _itchat_mod
             self._itchat = itchat
 
             @itchat.msg_register(TEXT, isGroupChat=True)
@@ -515,12 +561,30 @@ class WxPowerBot:
                 try: p.unlink()
                 except FileNotFoundError: pass
 
-            itchat.auto_login(hotReload=False,
-                              qrCallback=self._qr_callback, loginCallback=self._login_callback,
-                              exitCallback=lambda: logger.warning("已退出登录"))
+            # auto_login 失败/被要求换码时重试（登录成功才 break）
+            # hotReload=True：会话落盘到 state/itchat.pkl，重启容器无需重新扫码
+            while True:
+                try:
+                    itchat.auto_login(hotReload=True,
+                                      statusStorageDir=str(self.pkl_file),
+                                      qrCallback=self._qr_callback, loginCallback=self._login_callback,
+                                      exitCallback=lambda: logger.warning("已退出登录"))
+                    break
+                except _QRRefreshRequested:
+                    # itchat 的 login() 异常退出后 isLogging 仍为 True，必须复位才能重新登录
+                    try: itchat.isLogging = False
+                    except Exception: pass
+                    continue
+                except Exception:
+                    logger.exception("登录失败，5 秒后重试")
+                    try: itchat.isLogging = False
+                    except Exception: pass
+                    time.sleep(5)
             logger.info("消息监听已启动")
-            self.tg_forwarder.start_poll(self._itchat)
+            self.tg_forwarder.start_poll(self._itchat, lambda: self._acl.get("groups", {}))
             self.lsposed.start(self._itchat, lambda: self._acl.get("groups", {}))
+            # 公众号推文轮询（原来漏了启动调用，导致 WeRSS 推送完全不工作）
+            self.werss.start(self._itchat, lambda: self._acl.get("groups", {}))
             self.cftc.register_handlers(self)
             itchat.run(blockThread=True)
         except Exception:
@@ -547,6 +611,44 @@ class WxPowerBot:
             "username": self.get("cftc_username", ""),
             "password": self.get("cftc_password", ""),
         }, storage)
+
+    def _cftc_short_url(self, url: str) -> str:
+        """K-Vault: /file/xxx → /s/xxx 短链；其它图床原样返回。"""
+        if not url:
+            return ""
+        try:
+            from urllib.parse import urlparse, urlunparse
+            p = urlparse(url)
+            if "/file/" in p.path:
+                short_path = p.path.replace("/file/", "/s/", 1)
+                return urlunparse(p._replace(path=short_path))
+        except Exception:
+            pass
+        return url
+
+    def _make_qrcode(self, url: str) -> str:
+        """生成链接二维码图片，返回临时文件路径；失败返回空串。"""
+        if not url:
+            return ""
+        try:
+            import uuid
+            import qrcode
+            img = qrcode.make(url)
+            path = str(self.data_dir / ("qr_%s.png" % uuid.uuid4().hex))
+            img.save(path)
+            return path
+        except Exception:
+            logger.exception("生成二维码失败")
+            return ""
+
+    def _send_image(self, chat_id: str, file_path: str) -> None:
+        if self._itchat is None:
+            return
+        try:
+            self._itchat.send_image(file_path, toUserName=chat_id)
+            logger.info("SEND IMAGE -> %s: %s", chat_id[:16], file_path)
+        except Exception:
+            logger.exception("send image to %s failed", chat_id[:16])
 
     # ── 启动/停止 ────────────────────────────────────────────────────
 

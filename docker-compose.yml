@@ -1,22 +1,33 @@
-version: "3.8"
-
 services:
   wxpowerbot:
     build: .
+    image: wxpowerbot:latest
     container_name: wxpowerbot
     restart: unless-stopped
     volumes:
       - ./data:/data
     ports:
-      - "8645:8645"   # 管理后台
+      # 宿主 8645 已被原有 hermes 占用，映射到 18645；容器内仍是 8645
+      # 这样 fnOS Docker 界面会显示可点击的端口链接
+      - "18645:8645"   # 管理后台
     environment:
       - WXPOWERBOT_DATA_DIR=/data
       - TZ=Asia/Shanghai
-      # 配置项可通过环境变量覆盖（优先级高于 config.json）
-      # - WXPOWERBOT_ADMIN_USERS=昵称1,昵称2
-      # - WXPOWERBOT_PANSOU_API=http://192.168.1.100:850/api/search
+      # 容器在 bridge 网络，访问宿主机服务请用宿主机 IP（不要用 127.0.0.1）
+      # - WXPOWERBOT_PANSOU_API=http://192.168.10.216:850/api/search
       # - WXPOWERBOT_CFTC_USERNAME=xxx
       # - WXPOWERBOT_CFTC_PASSWORD=xxx
-      # - WXPOWERBOT_WERSS_BASE=https://werss.example.com
+      # - WXPOWERBOT_WERSS_BASE=http://192.168.10.216:8001/api/v1/wx
       # - WXPOWERBOT_WERSS_USER=xxx
       # - WXPOWERBOT_WERSS_PASS=xxx
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8645/api/admin/health',timeout=5).status==200 else 1)"]
+      interval: 20s
+      timeout: 8s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
